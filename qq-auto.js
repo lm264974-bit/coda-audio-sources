@@ -1,7 +1,7 @@
 /*!
  * @name QQ音乐云端热更音源
  * @description QQ 音乐专精云端热更音源：动态读取 GitHub routes.json 路由表，严格过滤 RS02 30 秒试听与无密钥加密容器，失败自动强刷云端配置并重试，兼容电脑 YesPlayMusic 与手机 Coda
- * @version 2.0.0
+ * @version 2.1.0
  * @author Coda Local
  */
 
@@ -18,6 +18,8 @@ const ROUTES_URLS = [
 ]
 
 const ROUTES_TTL_MS = 15 * 60 * 1000
+const ROUTES_FAIL_COOLDOWN_MS = 5 * 60 * 1000
+const ROUTES_COLD_WAIT_MS = 600
 const FORCE_REFRESH_MIN_AGE_MS = 60 * 1000
 
 const DEFAULT_ROUTES = {
@@ -26,7 +28,6 @@ const DEFAULT_ROUTES = {
   tx: {
     endpoints: [
       { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
-      { type: 'vkeys_v2', url: 'https://api.vkeys.cn/v2/music/tencent/geturl?mid={mid}&quality={q}' },
     ],
   },
 }
@@ -69,6 +70,7 @@ const CACHE_MAX = 200
 
 let activeRoutes = DEFAULT_ROUTES
 let routesLoadedAt = 0
+let routesLastAttemptAt = 0
 let routesFromRemote = false
 let routesInflight = null
 
@@ -145,6 +147,7 @@ function isPlayableUrl(url) {
 
 function normalizeUrl(url) {
   const s = String(url || '').trim()
+  if (IS_DESKTOP) return s
   if (/^http:\/\/(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com\//i.test(s)) {
     return 'https://' + s.slice(7)
   }
@@ -184,54 +187,121 @@ function lxRequest(url, options, timeoutMs) {
   })
 }
 
+function firstFulfilled(promises) {
+  return new Promise((resolve, reject) => {
+    let remaining = promises.length
+    const errors = []
+    if (!remaining) return reject(new Error('无可用镜像'))
+    for (let i = 0; i < promises.length; i += 1) {
+      Promise.resolve(promises[i]).then(
+        (val) => resolve(val),
+        (err) => {
+          errors[i] = (err && err.message) || String(err)
+          remaining -= 1
+          if (remaining === 0) reject(new Error(errors.filter(Boolean).join('；')))
+        }
+      )
+    }
+  })
+}
+
 async function fetchRemoteRoutes(forceBust) {
   const bust = forceBust ? `?_t=${Date.now()}` : ''
-  for (let i = 0; i < ROUTES_URLS.length; i += 1) {
-    try {
-      const { resp, body } = await lxRequest(
-        ROUTES_URLS[i] + bust,
-        {
-          method: 'GET',
-          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-        },
-        4000
-      )
-      if (Number(resp.statusCode || 0) !== 200) continue
-      const parsed = parseJsonBody(body)
-      if (parsed && parsed.tx && Array.isArray(parsed.tx.endpoints) && parsed.tx.endpoints.length) {
-        return parsed
-      }
-    } catch (_) {
-      // try next mirror
-    }
+  try {
+    return await firstFulfilled(
+      ROUTES_URLS.map(async (u) => {
+        const { resp, body } = await lxRequest(
+          u + bust,
+          {
+            method: 'GET',
+            headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+          },
+          2500
+        )
+        if (Number(resp.statusCode || 0) !== 200) {
+          throw new Error(`HTTP ${resp.statusCode || 0}`)
+        }
+        const parsed = parseJsonBody(body)
+        if (parsed && parsed.tx && Array.isArray(parsed.tx.endpoints) && parsed.tx.endpoints.length) {
+          return parsed
+        }
+        throw new Error('routes.json 格式无效')
+      })
+    )
+  } catch (_) {
+    return null
   }
-  return null
+}
+
+function refreshRoutesInBackground(forceBust) {
+  if (routesInflight) return routesInflight
+  routesLastAttemptAt = Date.now()
+  routesInflight = (async () => {
+    try {
+      const remote = await fetchRemoteRoutes(Boolean(forceBust))
+      if (remote) {
+        activeRoutes = remote
+        routesLoadedAt = Date.now()
+        routesFromRemote = true
+      } else if (!routesLoadedAt) {
+        routesLoadedAt = Date.now()
+      }
+      return activeRoutes
+    } catch (_) {
+      if (!routesLoadedAt) routesLoadedAt = Date.now()
+      return activeRoutes
+    } finally {
+      routesInflight = null
+    }
+  })()
+  return routesInflight
 }
 
 async function getRoutes(forceRefresh) {
   const now = Date.now()
-  if (!forceRefresh && routesFromRemote && routesLoadedAt && now - routesLoadedAt < ROUTES_TTL_MS) {
-    return activeRoutes
-  }
-  if (routesInflight) return routesInflight
-
-  routesInflight = (async () => {
-    const remote = await fetchRemoteRoutes(Boolean(forceRefresh))
-    if (remote) {
-      activeRoutes = remote
-      routesLoadedAt = Date.now()
-      routesFromRemote = true
-    } else if (!routesLoadedAt) {
-      routesLoadedAt = Date.now()
+  if (!forceRefresh) {
+    if (routesLoadedAt > 0) {
+      if (
+        (routesFromRemote && now - routesLoadedAt >= ROUTES_TTL_MS) ||
+        (!routesFromRemote && now - routesLastAttemptAt >= ROUTES_FAIL_COOLDOWN_MS)
+      ) {
+        refreshRoutesInBackground(false)
+      }
+      return activeRoutes
     }
-    return activeRoutes
-  })()
 
-  try {
-    return await routesInflight
-  } finally {
-    routesInflight = null
+    await new Promise((resolve) => {
+      let done = false
+      const timer = safeSetTimeout(() => {
+        if (!done) {
+          done = true
+          resolve()
+        }
+      }, ROUTES_COLD_WAIT_MS)
+      refreshRoutesInBackground(false).then(
+        () => {
+          if (!done) {
+            done = true
+            safeClearTimeout(timer)
+            resolve()
+          }
+        },
+        () => {
+          if (!done) {
+            done = true
+            safeClearTimeout(timer)
+            resolve()
+          }
+        }
+      )
+    })
+    return activeRoutes
   }
+
+  if (now - routesLastAttemptAt >= FORCE_REFRESH_MIN_AGE_MS) {
+    await refreshRoutesInBackground(true)
+  }
+  return activeRoutes
 }
 
 async function fetchEndpoints(endpoints, mid, musicInfo, qualityCode) {
@@ -261,7 +331,7 @@ async function fetchEndpoints(endpoints, mid, musicInfo, qualityCode) {
         },
         ep.headers || {}
       )
-      const { body } = await lxRequest(targetUrl, { method: 'GET', headers: headers }, 6000)
+      const { body } = await lxRequest(targetUrl, { method: 'GET', headers: headers }, 4500)
       const data = parseJsonBody(body)
       const url = extractUrl(data, ep.urlField)
       if (isPlayableUrl(url)) {
@@ -376,3 +446,5 @@ send(EVENT_NAMES.inited, {
     },
   },
 })
+
+refreshRoutesInBackground(false)
