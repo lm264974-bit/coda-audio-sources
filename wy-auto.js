@@ -1,7 +1,7 @@
 /*!
  * @name 网易云云端热更音源
  * @description 网易云专精云端热更音源：动态读取 GitHub routes.json 路由表（支持超清母带/沉浸环绕声/Hi-Res/无损 + 灰歌严格匹配 QQ 换源 + 多线容灾），失败自动强刷云端配置并重试，兼容电脑 YesPlayMusic 与手机 Coda
- * @version 2.0.0
+ * @version 2.1.0
  * @author Coda Local
  */
 
@@ -19,8 +19,14 @@ const ROUTES_URLS = [
 ]
 
 const ROUTES_TTL_MS = 15 * 60 * 1000
+const ROUTES_FAIL_COOLDOWN_MS = 5 * 60 * 1000
+const ROUTES_COLD_WAIT_MS = 600
 const FORCE_REFRESH_MIN_AGE_MS = 60 * 1000
-const HEDGE_DELAY_MS = 1200
+const HEDGE_DELAY_MS = 900
+const QQ_PREWARM_DELAY_MS = 1200
+const QQ_FALLBACK_DELAY_MS = 1800
+const KXWA_404_TTL_MS = 10 * 60 * 1000
+const QQ_SEARCH_TTL_MS = 15 * 60 * 1000
 const TOKEN_TTL_MS = 4 * 60 * 1000
 const CACHE_TTL_MS = 15 * 60 * 1000
 const CACHE_MAX = 200
@@ -45,7 +51,6 @@ const DEFAULT_ROUTES = {
   tx: {
     endpoints: [
       { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
-      { type: 'vkeys_v2', url: 'https://api.vkeys.cn/v2/music/tencent/geturl?mid={mid}&quality={q}' },
     ],
   },
 }
@@ -125,11 +130,15 @@ let tokenInflight = null
 
 let activeRoutes = DEFAULT_ROUTES
 let routesLoadedAt = 0
+let routesLastAttemptAt = 0
 let routesFromRemote = false
 let routesInflight = null
 
 const cache = new Map()
 const inflight = new Map()
+const kxwa404Cache = new Map()
+const qqSearchCache = new Map()
+const qqSearchInflight = new Map()
 
 function safeSetTimeout(fn, ms) {
   return typeof setTimeout === 'function' ? setTimeout(fn, ms) : null
@@ -212,6 +221,7 @@ function isPlayableAudioUrl(url) {
 
 function upgradeAudioUrl(url) {
   const s = String(url || '').trim()
+  if (IS_DESKTOP) return s
   if (/^http:\/\/(?:[a-z0-9-]+\.music\.126\.net|car-[a-z0-9-]+\.kuwo\.cn|(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com)\//i.test(s)) {
     return 'https://' + s.slice(7)
   }
@@ -254,57 +264,124 @@ function lxRequest(url, options, timeoutMs) {
   })
 }
 
+function firstFulfilled(promises) {
+  return new Promise((resolve, reject) => {
+    let remaining = promises.length
+    const errors = []
+    if (!remaining) return reject(new Error('无可用备用线路'))
+    for (let i = 0; i < promises.length; i += 1) {
+      Promise.resolve(promises[i]).then(
+        (val) => resolve(val),
+        (err) => {
+          errors[i] = (err && err.message) || String(err)
+          remaining -= 1
+          if (remaining === 0) reject(new Error(errors.filter(Boolean).join('；')))
+        }
+      )
+    }
+  })
+}
+
 async function fetchRemoteRoutes(forceBust) {
   const bust = forceBust ? `?_t=${Date.now()}` : ''
-  for (let i = 0; i < ROUTES_URLS.length; i += 1) {
-    try {
-      const { resp, body } = await lxRequest(
-        ROUTES_URLS[i] + bust,
-        {
-          method: 'GET',
-          headers: {
-            'User-Agent': 'Mozilla/5.0',
-            Accept: 'application/json',
+  try {
+    return await firstFulfilled(
+      ROUTES_URLS.map(async (u) => {
+        const { resp, body } = await lxRequest(
+          u + bust,
+          {
+            method: 'GET',
+            headers: {
+              'User-Agent': 'Mozilla/5.0',
+              Accept: 'application/json',
+            },
           },
-        },
-        4000
-      )
-      if (Number(resp.statusCode || 0) !== 200) continue
-      const parsed = parseJsonBody(body)
-      if (parsed && parsed.wy && parsed.tx && Array.isArray(parsed.tx.endpoints)) {
-        return parsed
-      }
-    } catch (_) {
-      // try next mirror
-    }
+          2500
+        )
+        if (Number(resp.statusCode || 0) !== 200) {
+          throw new Error(`HTTP ${resp.statusCode || 0}`)
+        }
+        const parsed = parseJsonBody(body)
+        if (parsed && parsed.wy && parsed.tx && Array.isArray(parsed.tx.endpoints)) {
+          return parsed
+        }
+        throw new Error('routes.json 格式无效')
+      })
+    )
+  } catch (_) {
+    return null
   }
-  return null
+}
+
+function refreshRoutesInBackground(forceBust) {
+  if (routesInflight) return routesInflight
+  routesLastAttemptAt = Date.now()
+  routesInflight = (async () => {
+    try {
+      const remote = await fetchRemoteRoutes(Boolean(forceBust))
+      if (remote) {
+        activeRoutes = remote
+        routesLoadedAt = Date.now()
+        routesFromRemote = true
+      } else if (!routesLoadedAt) {
+        routesLoadedAt = Date.now()
+      }
+      return activeRoutes
+    } catch (_) {
+      if (!routesLoadedAt) routesLoadedAt = Date.now()
+      return activeRoutes
+    } finally {
+      routesInflight = null
+    }
+  })()
+  return routesInflight
 }
 
 async function getRoutes(forceRefresh) {
   const now = Date.now()
-  if (!forceRefresh && routesFromRemote && routesLoadedAt && now - routesLoadedAt < ROUTES_TTL_MS) {
-    return activeRoutes
-  }
-  if (routesInflight) return routesInflight
-
-  routesInflight = (async () => {
-    const remote = await fetchRemoteRoutes(Boolean(forceRefresh))
-    if (remote) {
-      activeRoutes = remote
-      routesLoadedAt = Date.now()
-      routesFromRemote = true
-    } else if (!routesLoadedAt) {
-      routesLoadedAt = Date.now()
+  if (!forceRefresh) {
+    if (routesLoadedAt > 0) {
+      if (
+        (routesFromRemote && now - routesLoadedAt >= ROUTES_TTL_MS) ||
+        (!routesFromRemote && now - routesLastAttemptAt >= ROUTES_FAIL_COOLDOWN_MS)
+      ) {
+        refreshRoutesInBackground(false)
+      }
+      return activeRoutes
     }
-    return activeRoutes
-  })()
 
-  try {
-    return await routesInflight
-  } finally {
-    routesInflight = null
+    await new Promise((resolve) => {
+      let done = false
+      const timer = safeSetTimeout(() => {
+        if (!done) {
+          done = true
+          resolve()
+        }
+      }, ROUTES_COLD_WAIT_MS)
+      refreshRoutesInBackground(false).then(
+        () => {
+          if (!done) {
+            done = true
+            safeClearTimeout(timer)
+            resolve()
+          }
+        },
+        () => {
+          if (!done) {
+            done = true
+            safeClearTimeout(timer)
+            resolve()
+          }
+        }
+      )
+    })
+    return activeRoutes
   }
+
+  if (now - routesLastAttemptAt >= FORCE_REFRESH_MIN_AGE_MS) {
+    await refreshRoutesInBackground(true)
+  }
+  return activeRoutes
 }
 
 async function ensureKxwaToken(base, forceRefresh) {
@@ -355,6 +432,10 @@ async function ensureKxwaToken(base, forceRefresh) {
 }
 
 async function queryKxwa(route, songId, musicInfo, tier, retried) {
+  const hit404 = kxwa404Cache.get(songId)
+  if (hit404 && hit404 > Date.now()) {
+    throw new Error('主线: 404缓存跳过')
+  }
   const base = String((route && route.base) || '').replace(/\/+$/, '')
   if (!base) throw new Error('主线地址缺失')
   const token = await ensureKxwaToken(base, Boolean(retried))
@@ -379,7 +460,7 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
         Accept: 'application/json',
       },
     },
-    6000
+    4500
   )
 
   const status = Number(resp.statusCode || 0)
@@ -397,7 +478,11 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
   }
 
   if (status && (status < 200 || status >= 300)) {
-    throw new Error(`主线HTTP ${status}`)
+    const errText = `主线HTTP ${status}`
+    if (/404|不存在|无版权/i.test(errText)) {
+      kxwa404Cache.set(songId, Date.now() + KXWA_404_TTL_MS)
+    }
+    throw new Error(errText)
   }
   if (!json || typeof json !== 'object') {
     throw new Error('主线响应无效')
@@ -409,6 +494,9 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
   }
 
   const errMsg = String(json.msg || json.message || '未返回播放地址')
+  if (/404|不存在|无版权/i.test(errMsg)) {
+    kxwa404Cache.set(songId, Date.now() + KXWA_404_TTL_MS)
+  }
   throw new Error(`主线: ${errMsg}`)
 }
 
@@ -676,15 +764,47 @@ async function searchQqCandidates(routes, keyword) {
   throw new Error(errors.join('；') || 'QQ 搜歌失败')
 }
 
+function getQqSearchKeyword(reqName, reqSinger) {
+  return reqSinger ? `${reqName} ${reqSinger}` : reqName
+}
+
+async function resolveQqMid(routes, reqName, reqSinger) {
+  const cleanName = String(reqName || '').trim()
+  if (!cleanName) return null
+  const cleanSinger = String(reqSinger || '').trim()
+  const keyword = getQqSearchKeyword(cleanName, cleanSinger)
+  const now = Date.now()
+  const cached = qqSearchCache.get(keyword)
+  if (cached && cached.expire > now) {
+    return cached.mid
+  }
+  if (qqSearchInflight.has(keyword)) {
+    return qqSearchInflight.get(keyword)
+  }
+
+  const task = (async () => {
+    const list = await searchQqCandidates(routes, keyword)
+    const matched = pickBestQqTrack(list, cleanName, cleanSinger)
+    const mid = matched && matched.mid ? String(matched.mid) : null
+    qqSearchCache.set(keyword, { mid, expire: Date.now() + QQ_SEARCH_TTL_MS })
+    return mid
+  })()
+
+  qqSearchInflight.set(keyword, task)
+  try {
+    return await task
+  } finally {
+    qqSearchInflight.delete(keyword)
+  }
+}
+
 async function queryQqCrossSwap(routes, musicInfo, tier) {
   const reqName = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
   if (!reqName) throw new Error('无歌名，跳过换源')
   const reqSinger = String((musicInfo && (musicInfo.singer || musicInfo.artist)) || '').trim()
-  const keyword = reqSinger ? `${reqName} ${reqSinger}` : reqName
 
-  const list = await searchQqCandidates(routes, keyword)
-  const matched = pickBestQqTrack(list, reqName, reqSinger)
-  if (!matched || !matched.mid) throw new Error('QQ 严格匹配无结果')
+  const mid = await resolveQqMid(routes, reqName, reqSinger)
+  if (!mid) throw new Error('QQ 严格匹配无结果')
 
   const codes = QQ_QUALITY_CODES[tier] || [10]
   const txEndpoints = (routes && routes.tx && Array.isArray(routes.tx.endpoints) && routes.tx.endpoints.length)
@@ -698,7 +818,7 @@ async function queryQqCrossSwap(routes, musicInfo, tier) {
       const ep = txEndpoints[e]
       if (!ep || !ep.url) continue
       try {
-        const url = fillTemplate(ep.url, { mid: matched.mid, q: q, quality: qName })
+        const url = fillTemplate(ep.url, { mid: mid, q: q, quality: qName })
         const headers = Object.assign(
           {
             'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
@@ -706,7 +826,7 @@ async function queryQqCrossSwap(routes, musicInfo, tier) {
           },
           ep.headers || {}
         )
-        const res = await lxRequest(url, { method: 'GET', headers: headers }, 5000)
+        const res = await lxRequest(url, { method: 'GET', headers: headers }, 4500)
         const json = parseJsonBody(res.body)
         const audioUrl = extractAudioUrl(json, ep.urlField)
         if (isPlayableAudioUrl(audioUrl)) return upgradeAudioUrl(audioUrl)
@@ -746,30 +866,13 @@ async function queryMetingHead(route, songId) {
   return url
 }
 
-function firstFulfilled(promises) {
-  return new Promise((resolve, reject) => {
-    let remaining = promises.length
-    const errors = []
-    if (!remaining) return reject(new Error('无可用备用线路'))
-    for (let i = 0; i < promises.length; i += 1) {
-      Promise.resolve(promises[i]).then(
-        (val) => resolve(val),
-        (err) => {
-          errors[i] = (err && err.message) || String(err)
-          remaining -= 1
-          if (remaining === 0) reject(new Error(errors.filter(Boolean).join('；')))
-        }
-      )
-    }
-  })
-}
-
 function resolveNativeAndGray(routes, songId, musicInfo, tier) {
   const wy = (routes && routes.wy) || DEFAULT_ROUTES.wy
   const primary = wy.primary || DEFAULT_ROUTES.wy.primary
   const backups = Array.isArray(wy.backups) && wy.backups.length ? wy.backups : DEFAULT_ROUTES.wy.backups
 
   return new Promise((resolve, reject) => {
+    const startTs = Date.now()
     let settled = false
     let backupStarted = false
     let primaryErr = null
@@ -778,11 +881,20 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
     let qqStarted = false
     let qqDone = false
     let qqErr = null
+    let hedgeTimer = null
+    let qqPrewarmTimer = null
+    let qqFallbackTimer = null
+
+    const clearAllTimers = () => {
+      safeClearTimeout(hedgeTimer)
+      safeClearTimeout(qqPrewarmTimer)
+      safeClearTimeout(qqFallbackTimer)
+    }
 
     const finishOk = (url) => {
       if (settled) return
       settled = true
-      safeClearTimeout(hedgeTimer)
+      clearAllTimers()
       resolve({ url, qqTried: qqStarted })
     }
 
@@ -790,7 +902,7 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
       if (settled) return
       if (primaryErr && backupDone && (!qqStarted || qqDone)) {
         settled = true
-        safeClearTimeout(hedgeTimer)
+        clearAllTimers()
         const parts = [primaryErr, backupErr, qqErr].filter(Boolean)
         reject({ message: parts.join('；'), qqTried: qqStarted })
       }
@@ -804,6 +916,9 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
         (err) => {
           backupDone = true
           backupErr = (err && err.message) || String(err)
+          if (!settled && Date.now() - startTs >= QQ_FALLBACK_DELAY_MS) {
+            startQqSwap()
+          }
           maybeFail()
         }
       )
@@ -823,7 +938,26 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
       )
     }
 
-    const hedgeTimer = safeSetTimeout(startBackups, HEDGE_DELAY_MS)
+    const knownKxwa404 = (kxwa404Cache.get(songId) || 0) > Date.now()
+    if (knownKxwa404) {
+      primaryErr = '主线: 404缓存跳过'
+      startBackups()
+      startQqSwap()
+      maybeFail()
+      return
+    }
+
+    hedgeTimer = safeSetTimeout(startBackups, HEDGE_DELAY_MS)
+    qqPrewarmTimer = safeSetTimeout(() => {
+      if (!settled && musicInfo && (musicInfo.name || musicInfo.title)) {
+        resolveQqMid(routes, musicInfo.name || musicInfo.title, musicInfo.singer || musicInfo.artist).catch(() => {})
+      }
+    }, QQ_PREWARM_DELAY_MS)
+    qqFallbackTimer = safeSetTimeout(() => {
+      if (!settled && backupDone) {
+        startQqSwap()
+      }
+    }, QQ_FALLBACK_DELAY_MS)
 
     invokeWyRoute(primary, songId, musicInfo, tier).then(
       (url) => finishOk(url),
@@ -876,11 +1010,30 @@ async function resolveTier(routes, songId, musicInfo, tier) {
 
 async function resolveWithRoutes(routes, songId, musicInfo, tiers) {
   let lastError = null
+  const reqName = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
+  const reqSinger = String((musicInfo && (musicInfo.singer || musicInfo.artist)) || '').trim()
+  const keyword = reqName ? getQqSearchKeyword(reqName, reqSinger) : ''
+
   for (let i = 0; i < tiers.length; i += 1) {
     try {
       return await resolveTier(routes, songId, musicInfo, tiers[i])
     } catch (e) {
       lastError = e
+      const knownKxwa404 = (kxwa404Cache.get(songId) || 0) > Date.now()
+      if (knownKxwa404) {
+        const errMsg = (e && e.message) || ''
+        const qqCached = keyword ? qqSearchCache.get(keyword) : null
+        const qqMissed = /QQ 严格匹配无结果/i.test(errMsg) || (qqCached && qqCached.expire > Date.now() && qqCached.mid === null)
+        if (qqMissed || tiers[i] === '320k' || tiers[i] === '128k') {
+          break
+        }
+        const idx320 = tiers.indexOf('320k')
+        if (idx320 > i) {
+          i = idx320 - 1
+        } else {
+          break
+        }
+      }
     }
   }
   throw lastError || new Error('网易云解析失败')
@@ -967,3 +1120,5 @@ send(EVENT_NAMES.inited, {
     },
   },
 })
+
+refreshRoutesInBackground(false)
