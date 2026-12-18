@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-15T06:55:00.000Z",
-  "lastVerifiedAt": "2026-12-15T06:55:00.000Z",
+  "updatedAt": "2026-12-18T18:22:00.000Z",
+  "lastVerifiedAt": "2026-12-18T18:22:00.000Z",
   "wy": {
     "primary": {
       "type": "kxwa",
@@ -40,10 +40,6 @@
       {
         "type": "vkeys_v3",
         "url": "https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}"
-      },
-      {
-        "type": "vkeys_v2",
-        "url": "https://api.vkeys.cn/v2/music/tencent/geturl?mid={mid}&quality={q}"
       }
     ]
   }
