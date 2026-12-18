@@ -447,8 +447,8 @@ async function main() {
       txHealed = true;
     }
   } else {
-    const cleaned = txResults.filter((r) => r.tlsOk).map((r) => r.ep);
-    if (cleaned.length !== routes.tx.endpoints.length) {
+    const cleaned = txResults.filter((r) => r.tlsOk && r.passed > 0).map((r) => r.ep);
+    if (cleaned.length > 0 && cleaned.length !== routes.tx.endpoints.length) {
       routes.tx.endpoints = cleaned;
       routesModified = true;
     }
