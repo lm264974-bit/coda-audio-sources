@@ -275,6 +275,7 @@ async function getRoutes(forceRefresh) {
       const timer = safeSetTimeout(() => {
         if (!done) {
           done = true
+          if (!routesLoadedAt) routesLoadedAt = Date.now()
           resolve()
         }
       }, ROUTES_COLD_WAIT_MS)
