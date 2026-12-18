@@ -26,6 +26,7 @@ const HEDGE_DELAY_MS = 900
 const QQ_PREWARM_DELAY_MS = 1200
 const QQ_FALLBACK_DELAY_MS = 1800
 const KXWA_404_TTL_MS = 10 * 60 * 1000
+const KXWA_TIMEOUT_TTL_MS = 2 * 60 * 1000
 const QQ_SEARCH_TTL_MS = 15 * 60 * 1000
 const TOKEN_TTL_MS = 4 * 60 * 1000
 const CACHE_TTL_MS = 15 * 60 * 1000
@@ -450,19 +451,28 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
     `&songmid=${encodeURIComponent(songId)}&interval=${encodeURIComponent(interval)}` +
     `&albumName=${encodeURIComponent(album)}&quality=${encodeURIComponent(tier)}`
 
-  const { resp, body } = await lxRequest(
-    `${base}/?${qs}`,
-    {
-      method: 'GET',
-      headers: {
-        'X-Token': token,
-        'User-Agent': 'lx-music',
-        'X-Client': CLIENT_HEADER,
-        Accept: 'application/json',
+  let resp
+  let body
+  try {
+    ;({ resp, body } = await lxRequest(
+      `${base}/?${qs}`,
+      {
+        method: 'GET',
+        headers: {
+          'X-Token': token,
+          'User-Agent': 'lx-music',
+          'X-Client': CLIENT_HEADER,
+          Accept: 'application/json',
+        },
       },
-    },
-    4000
-  )
+      4000
+    ))
+  } catch (reqErr) {
+    if (/超时|timeout|abort/i.test((reqErr && reqErr.message) || String(reqErr))) {
+      kxwa404Cache.set(songId, Date.now() + KXWA_TIMEOUT_TTL_MS)
+    }
+    throw reqErr
+  }
 
   const status = Number(resp.statusCode || 0)
   const json = parseJsonBody(body)
