@@ -355,6 +355,7 @@ async function getRoutes(forceRefresh) {
       const timer = safeSetTimeout(() => {
         if (!done) {
           done = true
+          if (!routesLoadedAt) routesLoadedAt = Date.now()
           resolve()
         }
       }, ROUTES_COLD_WAIT_MS)
@@ -460,7 +461,7 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
         Accept: 'application/json',
       },
     },
-    4500
+    4000
   )
 
   const status = Number(resp.statusCode || 0)
@@ -514,7 +515,7 @@ async function queryHyw(route, songId, musicInfo, tier) {
     (key ? `&key=${encodeURIComponent(key)}` : '')
 
   const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?'
-  const { resp, body } = await lxRequest(baseUrl + sep + qs, { method: 'GET' }, 5500)
+  const { resp, body } = await lxRequest(baseUrl + sep + qs, { method: 'GET' }, 3000)
   const status = Number(resp.statusCode || 0)
   if (status && (status < 200 || status >= 300)) {
     throw new Error(`HYW HTTP ${status}`)
@@ -557,7 +558,7 @@ async function queryHaitang(route, songId, tier) {
   const level = NETEASE_LEVEL[tier] || 'lossless'
   const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?'
   const url = `${baseUrl}${sep}type=json&id=${encodeURIComponent(songId)}&level=${encodeURIComponent(level)}`
-  const { resp, body } = await lxRequest(url, { method: 'GET' }, 3500)
+  const { resp, body } = await lxRequest(url, { method: 'GET' }, 3000)
   const status = Number(resp.statusCode || 0)
   if (status && (status < 200 || status >= 300)) {
     throw new Error(`海棠HTTP ${status}`)
@@ -709,7 +710,7 @@ async function searchQqCandidates(routes, keyword) {
               Accept: 'application/json',
             },
           },
-          4500
+          2500
         )
         if (Number(resp.statusCode || 0) === 200) {
           const json = parseJsonBody(body)
@@ -741,7 +742,7 @@ async function searchQqCandidates(routes, keyword) {
               Accept: 'application/json',
             },
           },
-          4500
+          2500
         )
         if (Number(resp.statusCode || 0) === 200) {
           const json = parseJsonBody(body)
@@ -849,7 +850,7 @@ async function queryMetingHead(route, songId) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36',
       },
     },
-    5000
+    2500
   )
   const status = Number(resp.statusCode || 0)
   if (status !== 200 && status !== 206) {
@@ -954,7 +955,7 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
       }
     }, QQ_PREWARM_DELAY_MS)
     qqFallbackTimer = safeSetTimeout(() => {
-      if (!settled && backupDone) {
+      if (!settled) {
         startQqSwap()
       }
     }, QQ_FALLBACK_DELAY_MS)
