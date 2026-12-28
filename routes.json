@@ -1,18 +1,14 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-18T18:22:00.000Z",
-  "lastVerifiedAt": "2026-12-18T18:22:00.000Z",
+  "updatedAt": "2026-12-28T03:16:16.712Z",
+  "lastVerifiedAt": "2026-12-28T03:16:16.712Z",
   "wy": {
     "primary": {
-      "type": "kxwa",
-      "base": "https://yy.kxwa.top/lx/api"
+      "type": "hyw",
+      "url": "https://23.254.145.153/api/music/url",
+      "key": "6C1F-53W0-GRKI-EVFG"
     },
     "backups": [
-      {
-        "type": "hyw",
-        "url": "https://23.254.145.153/api/music/url",
-        "key": "6C1F-53W0-GRKI-EVFG"
-      },
       {
         "type": "haitang",
         "url": "https://musicapi.haitangw.net/music/wy_song_kw.php"
