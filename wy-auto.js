@@ -1,7 +1,7 @@
 /*!
  * @name 网易云云端热更音源
  * @description 网易云专精云端热更音源：动态读取 GitHub routes.json 路由表（支持超清母带/沉浸环绕声/Hi-Res/无损 + 灰歌严格匹配 QQ 换源 + 多线容灾），失败自动强刷云端配置并重试，兼容电脑 YesPlayMusic 与手机 Coda
- * @version 2.1.0
+ * @version 2.2.0
  * @author Coda Local
  */
 
@@ -36,10 +36,11 @@ const DEFAULT_ROUTES = {
   schemaVersion: 1,
   updatedAt: 'builtin',
   wy: {
-    primary: { type: 'kxwa', base: 'https://yy.kxwa.top/lx/api' },
+    primary: { type: 'kxwa', base: 'https://yy.zddyr.top/lx/api' },
     backups: [
+      { type: 'kxwa', base: 'https://yy.kxwa.top/lx/api' },
+      { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
       { type: 'hyw', url: 'https://23.254.145.153/api/music/url', key: '6C1F-53W0-GRKI-EVFG' },
-      { type: 'haitang', url: 'https://musicapi.haitangw.net/music/wy_song_kw.php' },
     ],
     qqSearch: [
       { type: 'vkeys', url: 'https://api.vkeys.cn/v2/music/tencent/search/song' },
@@ -51,6 +52,8 @@ const DEFAULT_ROUTES = {
   },
   tx: {
     endpoints: [
+      { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
+      { type: 'json_get', url: 'https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={mid}&quality={q}', maxQuality: 8 },
       { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
     ],
   },
@@ -223,7 +226,7 @@ function isPlayableAudioUrl(url) {
 function upgradeAudioUrl(url) {
   const s = String(url || '').trim()
   if (IS_DESKTOP) return s
-  if (/^http:\/\/(?:[a-z0-9-]+\.music\.126\.net|car-[a-z0-9-]+\.kuwo\.cn|(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com)\//i.test(s)) {
+  if (/^http:\/\/(?:[a-z0-9-]+\.music\.126\.net|(?:kw|car)-[a-z0-9-]+\.kuwo\.cn|(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com)\//i.test(s)) {
     return 'https://' + s.slice(7)
   }
   return s
@@ -434,12 +437,13 @@ async function ensureKxwaToken(base, forceRefresh) {
 }
 
 async function queryKxwa(route, songId, musicInfo, tier, retried) {
-  const hit404 = kxwa404Cache.get(songId)
+  const base = String((route && route.base) || '').replace(/\/+$/, '')
+  if (!base) throw new Error('主线地址缺失')
+  const cacheKey = `${base}|${songId}`
+  const hit404 = kxwa404Cache.get(cacheKey)
   if (hit404 && hit404 > Date.now()) {
     throw new Error('主线: 404缓存跳过')
   }
-  const base = String((route && route.base) || '').replace(/\/+$/, '')
-  if (!base) throw new Error('主线地址缺失')
   const token = await ensureKxwaToken(base, Boolean(retried))
   const name = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
   const singer = String((musicInfo && (musicInfo.singer || musicInfo.artist)) || '').trim()
@@ -465,11 +469,11 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
           Accept: 'application/json',
         },
       },
-      4000
+      3500
     ))
   } catch (reqErr) {
     if (/超时|timeout|abort/i.test((reqErr && reqErr.message) || String(reqErr))) {
-      kxwa404Cache.set(songId, Date.now() + KXWA_TIMEOUT_TTL_MS)
+      kxwa404Cache.set(cacheKey, Date.now() + KXWA_TIMEOUT_TTL_MS)
     }
     throw reqErr
   }
@@ -491,7 +495,7 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
   if (status && (status < 200 || status >= 300)) {
     const errText = `主线HTTP ${status}`
     if (/404|不存在|无版权/i.test(errText)) {
-      kxwa404Cache.set(songId, Date.now() + KXWA_404_TTL_MS)
+      kxwa404Cache.set(cacheKey, Date.now() + KXWA_404_TTL_MS)
     }
     throw new Error(errText)
   }
@@ -506,7 +510,7 @@ async function queryKxwa(route, songId, musicInfo, tier, retried) {
 
   const errMsg = String(json.msg || json.message || '未返回播放地址')
   if (/404|不存在|无版权/i.test(errMsg)) {
-    kxwa404Cache.set(songId, Date.now() + KXWA_404_TTL_MS)
+    kxwa404Cache.set(cacheKey, Date.now() + KXWA_404_TTL_MS)
   }
   throw new Error(`主线: ${errMsg}`)
 }
@@ -622,10 +626,190 @@ async function queryJsonGetWy(route, songId, musicInfo, tier) {
   return upgradeAudioUrl(audioUrl)
 }
 
+function matchesKuwoTrack(data, reqName, reqSinger) {
+  if (!data || typeof data !== 'object') return false
+  const reqNorm = normalizeMatchText(reqName)
+  if (!reqNorm) return false
+  const title = String(data.song || data.name || '').trim()
+  const normTitle = normalizeMatchText(title)
+  if (!normTitle) return false
+  if (!hasSpecialVersionTag(reqName) && hasSpecialVersionTag(title)) return false
+  if (normTitle !== reqNorm && normTitle.indexOf(reqNorm) !== 0 && reqNorm.indexOf(normTitle) !== 0) {
+    return false
+  }
+  const reqArtists = splitArtists(reqSinger)
+  if (!reqArtists.length) return true
+  const candSinger = String(data.singer || data.artist || '').toLowerCase().replace(/\s+/g, '')
+  if (!candSinger) return false
+  for (let i = 0; i < reqArtists.length; i += 1) {
+    if (candSinger.indexOf(reqArtists[i]) >= 0 || reqArtists[i].indexOf(candSinger) >= 0) {
+      return true
+    }
+  }
+  return false
+}
+
+function pickKuwoBrIndex(types, tier) {
+  if (!Array.isArray(types) || !types.length) return 0
+  if (LOSSLESS_TIERS[tier]) {
+    let bestIdx = 0
+    let bestBr = -1
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (!t || String(t.format || '').toLowerCase() !== 'flac') continue
+      const br = Number(t.bitrate || 0)
+      if (br > bestBr) {
+        bestBr = br
+        bestIdx = i + 1
+      }
+    }
+    return bestIdx
+  }
+  if (tier === '320k') {
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'mp3' && Number(t.bitrate || 0) >= 320) return i + 1
+    }
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'flac') return i + 1
+    }
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'mp3') return i + 1
+    }
+    return 0
+  }
+  for (let i = 0; i < types.length; i += 1) {
+    const t = types[i]
+    if (t && String(t.format || '').toLowerCase() === 'mp3' && Number(t.bitrate || 0) >= 128) return i + 1
+  }
+  for (let i = 0; i < types.length; i += 1) {
+    const t = types[i]
+    const fmt = String((t && t.format) || '').toLowerCase()
+    if (fmt === 'mp3' || fmt === 'flac' || fmt === 'ogg') return i + 1
+  }
+  return 0
+}
+
+function isKuwoFlac(data, url) {
+  return String((data && data.format) || '').toLowerCase() === 'flac' || /\.flac(?:\?|$)/i.test(String(url || ''))
+}
+
+async function verifyKuwoUrlAlive(normalizedUrl) {
+  try {
+    const { resp } = await lxRequest(
+      normalizedUrl,
+      {
+        method: 'HEAD',
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+        },
+      },
+      2000
+    )
+    const status = Number(resp.statusCode || 0)
+    if (status !== 200 && status !== 206) return false
+    const cl = Number(getHeader(resp.headers, 'content-length') || 0)
+    if (cl > 0 && cl < 100000) return false
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+async function queryOiapiKuwo(route, musicInfo, tier) {
+  const reqName = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
+  if (!reqName) throw new Error('无歌名，跳过酷我')
+  const reqSinger = String((musicInfo && (musicInfo.singer || musicInfo.artist)) || '').trim()
+  const keywords = reqSinger ? [`${reqName} ${reqSinger}`, `${reqSinger} ${reqName}`] : [reqName]
+  const baseUrl = String((route && route.url) || 'https://oiapi.net/api/Kuwo').trim()
+  const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?'
+  const wantLossless = Boolean(LOSSLESS_TIERS[tier])
+  let anyMatched = false
+
+  for (let k = 0; k < keywords.length; k += 1) {
+    const keyword = keywords[k]
+    const fetchJson = async (extra) => {
+      const { resp, body } = await lxRequest(`${baseUrl}${sep}msg=${encodeURIComponent(keyword)}&n=1${extra}`, { method: 'GET' }, 3500)
+      const status = Number(resp.statusCode || 0)
+      if (status && (status < 200 || status >= 300)) throw new Error(`酷我HTTP ${status}`)
+      return parseJsonBody(body)
+    }
+
+    let candidateUrl = ''
+    let data = null
+    let br1Tried = false
+    if (wantLossless) {
+      br1Tried = true
+      const first = await fetchJson('&br=1').catch(() => null)
+      const fd = first && first.data
+      if (first && Number(first.code) === 1 && fd && matchesKuwoTrack(fd, reqName, reqSinger)) {
+        anyMatched = true
+        if (isPlayableAudioUrl(fd.url) && isKuwoFlac(fd, fd.url)) {
+          candidateUrl = fd.url
+        } else if (typeof fd === 'object') {
+          data = fd
+        }
+      } else if (first && Number(first.code) === 1 && fd && typeof fd === 'object') {
+        data = fd
+      }
+    }
+
+    if (!candidateUrl && (!data || !Array.isArray(data.types) || !data.types.length)) {
+      const listRes = await fetchJson('').catch(() => null)
+      if (listRes && Number(listRes.code) === 1 && listRes.data) {
+        data = listRes.data
+      }
+    }
+
+    if (!candidateUrl && data && matchesKuwoTrack(data, reqName, reqSinger)) {
+      anyMatched = true
+      if (!wantLossless) {
+        if (isPlayableAudioUrl(data.url)) {
+          candidateUrl = data.url
+        } else {
+          const idx = pickKuwoBrIndex(data.types, tier)
+          if (idx > 0) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null)
+            const d2 = r2 && r2.data
+            if (r2 && Number(r2.code) === 1 && d2 && matchesKuwoTrack(d2, reqName, reqSinger) && isPlayableAudioUrl(d2.url)) {
+              candidateUrl = d2.url
+            }
+          }
+        }
+      } else {
+        if (isPlayableAudioUrl(data.url) && isKuwoFlac(data, data.url)) {
+          candidateUrl = data.url
+        } else {
+          const idx = pickKuwoBrIndex(data.types, tier)
+          if (idx > 0 && (!br1Tried || idx !== 1)) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null)
+            const d2 = r2 && r2.data
+            if (r2 && Number(r2.code) === 1 && d2 && matchesKuwoTrack(d2, reqName, reqSinger) && isPlayableAudioUrl(d2.url) && isKuwoFlac(d2, d2.url)) {
+              candidateUrl = d2.url
+            }
+          }
+        }
+      }
+    }
+
+    if (candidateUrl) {
+      const finalUrl = upgradeAudioUrl(candidateUrl)
+      if (await verifyKuwoUrlAlive(finalUrl)) {
+        return finalUrl
+      }
+    }
+  }
+
+  throw new Error(anyMatched ? '酷我链接已过期或无目标音质流' : '酷我严格匹配无结果')
+}
+
 function invokeWyRoute(route, songId, musicInfo, tier) {
   if (!route || typeof route !== 'object') return Promise.reject(new Error('路由配置无效'))
   switch (route.type) {
     case 'kxwa': return queryKxwa(route, songId, musicInfo, tier, false)
+    case 'oiapi_kuwo': return queryOiapiKuwo(route, musicInfo, tier)
     case 'hyw': return queryHyw(route, songId, musicInfo, tier)
     case 'haitang': return queryHaitang(route, songId, tier)
     case 'json_get': return queryJsonGetWy(route, songId, musicInfo, tier)
@@ -702,13 +886,13 @@ async function searchQqCandidates(routes, keyword) {
   const providers = (routes && routes.wy && Array.isArray(routes.wy.qqSearch) && routes.wy.qqSearch.length)
     ? routes.wy.qqSearch
     : DEFAULT_ROUTES.wy.qqSearch
-  const errors = []
+  const tasks = []
 
   for (let i = 0; i < providers.length; i += 1) {
     const p = providers[i]
     if (!p || !p.url) continue
-    try {
-      if (p.type === 'vkeys') {
+    if (p.type === 'vkeys') {
+      tasks.push((async () => {
         const sep = p.url.indexOf('?') >= 0 ? '&' : '?'
         const url = `${p.url}${sep}word=${encodeURIComponent(keyword)}&num=6`
         const { resp, body } = await lxRequest(
@@ -720,7 +904,7 @@ async function searchQqCandidates(routes, keyword) {
               Accept: 'application/json',
             },
           },
-          2500
+          2000
         )
         if (Number(resp.statusCode || 0) === 200) {
           const json = parseJsonBody(body)
@@ -738,8 +922,10 @@ async function searchQqCandidates(routes, keyword) {
             }))
           }
         }
-        errors.push('vkeys搜歌无结果')
-      } else if (p.type === 'cyqq') {
+        throw new Error('vkeys搜歌无结果')
+      })())
+    } else if (p.type === 'cyqq') {
+      tasks.push((async () => {
         const sep = p.url.indexOf('?') >= 0 ? '&' : '?'
         const url = `${p.url}${sep}p=1&n=6&w=${encodeURIComponent(keyword)}&format=json`
         const { resp, body } = await lxRequest(
@@ -752,7 +938,7 @@ async function searchQqCandidates(routes, keyword) {
               Accept: 'application/json',
             },
           },
-          2500
+          2000
         )
         if (Number(resp.statusCode || 0) === 200) {
           const json = parseJsonBody(body)
@@ -765,14 +951,15 @@ async function searchQqCandidates(routes, keyword) {
             }))
           }
         }
-        errors.push('cyqq搜歌无结果')
-      }
-    } catch (e) {
-      errors.push((e && e.message) || String(e))
+        throw new Error('cyqq搜歌无结果')
+      })())
     }
   }
 
-  throw new Error(errors.join('；') || 'QQ 搜歌失败')
+  if (!tasks.length) {
+    throw new Error('QQ 搜歌失败')
+  }
+  return firstFulfilled(tasks)
 }
 
 function getQqSearchKeyword(reqName, reqSinger) {
@@ -828,6 +1015,8 @@ async function queryQqCrossSwap(routes, musicInfo, tier) {
     for (let e = 0; e < txEndpoints.length; e += 1) {
       const ep = txEndpoints[e]
       if (!ep || !ep.url) continue
+      if (ep.type === 'oiapi_kuwo') continue
+      if (ep.maxQuality && q > ep.maxQuality) continue
       try {
         const url = fillTemplate(ep.url, { mid: mid, q: q, quality: qName })
         const headers = Object.assign(
@@ -840,7 +1029,9 @@ async function queryQqCrossSwap(routes, musicInfo, tier) {
         const res = await lxRequest(url, { method: 'GET', headers: headers }, 4500)
         const json = parseJsonBody(res.body)
         const audioUrl = extractAudioUrl(json, ep.urlField)
-        if (isPlayableAudioUrl(audioUrl)) return upgradeAudioUrl(audioUrl)
+        if (!isPlayableAudioUrl(audioUrl)) continue
+        if (LOSSLESS_TIERS[tier] && /\.(?:m4a|aac|mp3)(?:\?|$)/i.test(audioUrl)) continue
+        return upgradeAudioUrl(audioUrl)
       } catch (_) {
         // try next endpoint/code
       }
@@ -860,7 +1051,7 @@ async function queryMetingHead(route, songId) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36',
       },
     },
-    2500
+    1500
   )
   const status = Number(resp.statusCode || 0)
   if (status !== 200 && status !== 206) {
@@ -949,7 +1140,9 @@ function resolveNativeAndGray(routes, songId, musicInfo, tier) {
       )
     }
 
-    const knownKxwa404 = (kxwa404Cache.get(songId) || 0) > Date.now()
+    const primaryBase = primary && primary.base ? String(primary.base).replace(/\/+$/, '') : ''
+    const primaryCacheKey = primaryBase ? `${primaryBase}|${songId}` : ''
+    const knownKxwa404 = primaryCacheKey ? (kxwa404Cache.get(primaryCacheKey) || 0) > Date.now() : false
     if (knownKxwa404) {
       primaryErr = '主线: 404缓存跳过'
       startBackups()
@@ -1030,11 +1223,17 @@ async function resolveWithRoutes(routes, songId, musicInfo, tiers) {
       return await resolveTier(routes, songId, musicInfo, tiers[i])
     } catch (e) {
       lastError = e
-      const knownKxwa404 = (kxwa404Cache.get(songId) || 0) > Date.now()
+      const primary = (routes && routes.wy && routes.wy.primary) || DEFAULT_ROUTES.wy.primary
+      const primaryBase = primary && primary.base ? String(primary.base).replace(/\/+$/, '') : ''
+      const knownKxwa404 = primaryBase ? (kxwa404Cache.get(`${primaryBase}|${songId}`) || 0) > Date.now() : false
       if (knownKxwa404) {
         const errMsg = (e && e.message) || ''
         const qqCached = keyword ? qqSearchCache.get(keyword) : null
-        const qqMissed = /QQ 严格匹配无结果/i.test(errMsg) || (qqCached && qqCached.expire > Date.now() && qqCached.mid === null)
+        const oiapiMatched = /酷我链接已过期或无目标音质流/i.test(errMsg)
+        const qqMissed =
+          /QQ 严格匹配无结果/i.test(errMsg) ||
+          (!oiapiMatched && /QQ 搜歌失败|超时|vkeys搜歌无结果|cyqq搜歌无结果/i.test(errMsg)) ||
+          (qqCached && qqCached.expire > Date.now() && qqCached.mid === null)
         if (qqMissed || tiers[i] === '320k' || tiers[i] === '128k') {
           break
         }
