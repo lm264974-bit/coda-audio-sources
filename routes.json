@@ -1,16 +1,20 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-29T14:38:25.987Z",
-  "lastVerifiedAt": "2026-12-29T14:38:25.987Z",
+  "updatedAt": "2026-12-29T14:45:00.000Z",
+  "lastVerifiedAt": "2026-12-29T14:45:00.000Z",
   "wy": {
     "primary": {
-      "type": "oiapi_kuwo",
-      "url": "https://oiapi.net/api/Kuwo"
+      "type": "kxwa",
+      "base": "https://yy1.zddyr.top/lx/api"
     },
     "backups": [
       {
         "type": "kxwa",
-        "base": "https://yy.kxwa.top/lx/api"
+        "base": "https://yy.zddyr.top/lx/api"
+      },
+      {
+        "type": "oiapi_kuwo",
+        "url": "https://oiapi.net/api/Kuwo"
       },
       {
         "type": "hyw",
