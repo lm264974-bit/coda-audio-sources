@@ -50,7 +50,7 @@ function checkTlsCert(rawUrl) {
       host,
       port,
       rejectUnauthorized: true,
-      timeout: 5000,
+      timeout: 8000,
     };
     if (!isIp) opts.servername = host;
     const sock = tls.connect(opts, () => {
@@ -67,6 +67,10 @@ function checkTlsCert(rawUrl) {
   });
   tlsCache.set(key, promise);
   return promise;
+}
+
+function isHardTlsFailure(reason) {
+  return /^(?:non-https|invalid-url|CERT_|ERR_TLS_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED_CERT)/i.test(String(reason || ''));
 }
 
 function parseAudio(buf) {
@@ -506,6 +510,7 @@ async function discoverFreshCandidates() {
         wyCandidates.push({ type: 'kxwa', base: m[0].replace(/\/+$/, '') });
       }
     }
+    wyCandidates.push({ type: 'kxwa', base: 'https://yy1.zddyr.top/lx/api' });
     if (all.includes('oiapi.net/api/Kuwo')) {
       wyCandidates.push({ type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' });
       txCandidates.push({ type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' });
@@ -556,10 +561,13 @@ async function main() {
   let routesModified = false;
 
   // 1. Check current WY primary & backups
+  const originalWyPrimaryKey = routeKey(routes.wy.primary);
   const currentWyPrimaryRes = await testWyRoute(routes.wy.primary);
   const currentBackupResults = await Promise.all((routes.wy.backups || []).map(testWyRoute));
 
-  const validBackups = currentBackupResults.filter((r) => r.tlsOk).map((r) => r.route);
+  const validBackups = currentBackupResults
+    .filter((r) => r.tlsOk || !isHardTlsFailure(r.tlsReason))
+    .map((r) => r.route);
   if (validBackups.length !== (routes.wy.backups || []).length) {
     routes.wy.backups = validBackups;
     routesModified = true;
@@ -574,6 +582,7 @@ async function main() {
       [
         ...(currentWyPrimaryRes.tlsOk && currentWyPrimaryRes.passed > 0 ? [routes.wy.primary] : []),
         ...(routes.wy.backups || []),
+        { type: 'kxwa', base: 'https://yy1.zddyr.top/lx/api' },
         { type: 'kxwa', base: 'https://yy.zddyr.top/lx/api' },
         { type: 'kxwa', base: 'https://yy.kxwa.top/lx/api' },
         { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
@@ -591,11 +600,15 @@ async function main() {
     }
     const passing = tested
       .filter((r) => r.tlsOk && r.passed > 0)
-      .sort((a, b) => (b.passed !== a.passed ? b.passed - a.passed : a.avgMs - b.avgMs));
+      .sort((a, b) => (
+        b.passed !== a.passed
+          ? b.passed - a.passed
+          : (a.route.type === 'kxwa' ? 0 : 1) - (b.route.type === 'kxwa' ? 0 : 1) || a.avgMs - b.avgMs
+      ));
 
     if (passing.length && routeKey(passing[0].route) !== routeKey(routes.wy.primary)) {
       const winner = passing[0].route;
-      const oldPrimary = currentWyPrimaryRes.tlsOk ? [routes.wy.primary] : [];
+      const oldPrimary = (currentWyPrimaryRes.tlsOk || !isHardTlsFailure(currentWyPrimaryRes.tlsReason)) ? [routes.wy.primary] : [];
       routes.wy.primary = winner;
       routes.wy.backups = dedupRoutes([...passing.slice(1).map((x) => x.route), ...oldPrimary, ...validBackups], routeKey)
         .filter((r) => routeKey(r) !== routeKey(winner));
@@ -603,7 +616,7 @@ async function main() {
       wyReport.healed = true;
       wyReport.activePrimary = passing[0];
     }
-    wyReport.candidates = tested.map((t) => ({ key: routeKey(t.route), tlsOk: t.tlsOk, passed: t.passed, avgMs: t.avgMs }));
+    wyReport.candidates = tested.map((t) => ({ key: routeKey(t.route), tlsOk: t.tlsOk, tlsReason: t.tlsReason, passed: t.passed, avgMs: t.avgMs }));
   }
 
   // 2. Check TX endpoints
@@ -696,6 +709,13 @@ async function main() {
     dryRun: DRY_RUN,
     routesUpdated: routesModified && afterJson !== beforeJson,
     wyAlive,
+    wyPrimaryOriginal: {
+      key: originalWyPrimaryKey,
+      tlsOk: currentWyPrimaryRes.tlsOk,
+      tlsReason: currentWyPrimaryRes.tlsReason,
+      passed: currentWyPrimaryRes.passed,
+      details: currentWyPrimaryRes.details,
+    },
     wyPrimary: {
       key: routeKey(routes.wy.primary),
       passed: activeWyPrimary.passed,
@@ -703,9 +723,11 @@ async function main() {
       avgMs: activeWyPrimary.avgMs,
       details: activeWyPrimary.details,
     },
+    ...(wyReport.healed ? { wyCandidates: wyReport.candidates } : {}),
     wyBackups: currentBackupResults.map((b) => ({
       key: routeKey(b.route),
       tlsOk: b.tlsOk,
+      tlsReason: b.tlsReason,
       passed: b.passed,
       avgMs: b.avgMs,
     })),
