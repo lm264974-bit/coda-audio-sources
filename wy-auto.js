@@ -34,11 +34,11 @@ const CACHE_MAX = 200
 
 const DEFAULT_ROUTES = {
   schemaVersion: 1,
-  updatedAt: 'builtin',
+  updatedAt: '2026-12-29T14:45:00.000Z',
   wy: {
-    primary: { type: 'kxwa', base: 'https://yy.zddyr.top/lx/api' },
+    primary: { type: 'kxwa', base: 'https://yy1.zddyr.top/lx/api' },
     backups: [
-      { type: 'kxwa', base: 'https://yy.kxwa.top/lx/api' },
+      { type: 'kxwa', base: 'https://yy.zddyr.top/lx/api' },
       { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
       { type: 'hyw', url: 'https://23.254.145.153/api/music/url', key: '6C1F-53W0-GRKI-EVFG' },
     ],
@@ -286,31 +286,50 @@ function firstFulfilled(promises) {
   })
 }
 
+function isRoutesFreshEnough(candidate, current) {
+  const candTs = Date.parse((candidate && candidate.updatedAt) || '')
+  const curTs = Date.parse((current && current.updatedAt) || '')
+  if (Number.isFinite(curTs) && (!Number.isFinite(candTs) || candTs < curTs)) {
+    return false
+  }
+  return true
+}
+
+async function fetchOneRoutesUrl(url, bust, timeoutMs) {
+  const { resp, body } = await lxRequest(
+    url + bust,
+    {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'application/json',
+      },
+    },
+    timeoutMs
+  )
+  if (Number(resp.statusCode || 0) !== 200) {
+    throw new Error(`HTTP ${resp.statusCode || 0}`)
+  }
+  const parsed = parseJsonBody(body)
+  if (!parsed || !parsed.wy || !parsed.tx || !Array.isArray(parsed.tx.endpoints)) {
+    throw new Error('routes.json 格式无效')
+  }
+  if (!isRoutesFreshEnough(parsed, activeRoutes)) {
+    throw new Error('routes.json 版本过旧')
+  }
+  return parsed
+}
+
 async function fetchRemoteRoutes(forceBust) {
   const bust = forceBust ? `?_t=${Date.now()}` : ''
   try {
+    return await fetchOneRoutesUrl(ROUTES_URLS[0], bust, 1800)
+  } catch (_) {
+    // fallback to CDN mirrors only if raw.githubusercontent.com fails, times out, or is stale
+  }
+  try {
     return await firstFulfilled(
-      ROUTES_URLS.map(async (u) => {
-        const { resp, body } = await lxRequest(
-          u + bust,
-          {
-            method: 'GET',
-            headers: {
-              'User-Agent': 'Mozilla/5.0',
-              Accept: 'application/json',
-            },
-          },
-          2500
-        )
-        if (Number(resp.statusCode || 0) !== 200) {
-          throw new Error(`HTTP ${resp.statusCode || 0}`)
-        }
-        const parsed = parseJsonBody(body)
-        if (parsed && parsed.wy && parsed.tx && Array.isArray(parsed.tx.endpoints)) {
-          return parsed
-        }
-        throw new Error('routes.json 格式无效')
-      })
+      ROUTES_URLS.slice(1).map((u) => fetchOneRoutesUrl(u, bust, 2500))
     )
   } catch (_) {
     return null
@@ -323,7 +342,7 @@ function refreshRoutesInBackground(forceBust) {
   routesInflight = (async () => {
     try {
       const remote = await fetchRemoteRoutes(Boolean(forceBust))
-      if (remote) {
+      if (remote && isRoutesFreshEnough(remote, activeRoutes)) {
         activeRoutes = remote
         routesLoadedAt = Date.now()
         routesFromRemote = true
