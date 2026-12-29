@@ -1,9 +1,9 @@
-name: Daily Audio Source Health Check
+name: Audio Source Health Check
 
 on:
   schedule:
-    # 23:37 UTC = 08:37 Asia/Seoul (UTC+9)
-    - cron: '37 23 * * *'
+    # Every 6 hours: 00:17, 06:17, 12:17, 18:17 UTC (09:17, 15:17, 21:17, 03:17 Asia/Seoul)
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
