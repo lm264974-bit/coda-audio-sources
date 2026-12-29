@@ -1,17 +1,25 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-28T03:16:16.712Z",
-  "lastVerifiedAt": "2026-12-28T03:16:16.712Z",
+  "updatedAt": "2026-12-29T14:28:00.000Z",
+  "lastVerifiedAt": "2026-12-29T14:28:00.000Z",
   "wy": {
     "primary": {
-      "type": "hyw",
-      "url": "https://23.254.145.153/api/music/url",
-      "key": "6C1F-53W0-GRKI-EVFG"
+      "type": "kxwa",
+      "base": "https://yy.zddyr.top/lx/api"
     },
     "backups": [
       {
-        "type": "haitang",
-        "url": "https://musicapi.haitangw.net/music/wy_song_kw.php"
+        "type": "kxwa",
+        "base": "https://yy.kxwa.top/lx/api"
+      },
+      {
+        "type": "oiapi_kuwo",
+        "url": "https://oiapi.net/api/Kuwo"
+      },
+      {
+        "type": "hyw",
+        "url": "https://23.254.145.153/api/music/url",
+        "key": "6C1F-53W0-GRKI-EVFG"
       }
     ],
     "qqSearch": [
@@ -33,6 +41,15 @@
   },
   "tx": {
     "endpoints": [
+      {
+        "type": "oiapi_kuwo",
+        "url": "https://oiapi.net/api/Kuwo"
+      },
+      {
+        "type": "json_get",
+        "url": "https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={mid}&quality={q}",
+        "maxQuality": 8
+      },
       {
         "type": "vkeys_v3",
         "url": "https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}"
