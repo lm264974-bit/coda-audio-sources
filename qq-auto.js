@@ -1,7 +1,7 @@
 /*!
  * @name QQ音乐云端热更音源
  * @description QQ 音乐专精云端热更音源：动态读取 GitHub routes.json 路由表，严格过滤 RS02 30 秒试听与无密钥加密容器，失败自动强刷云端配置并重试，兼容电脑 YesPlayMusic 与手机 Coda
- * @version 2.1.0
+ * @version 2.2.0
  * @author Coda Local
  */
 
@@ -27,6 +27,8 @@ const DEFAULT_ROUTES = {
   updatedAt: 'builtin',
   tx: {
     endpoints: [
+      { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
+      { type: 'json_get', url: 'https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={mid}&quality={q}', maxQuality: 8 },
       { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
     ],
   },
@@ -83,6 +85,16 @@ function safeSetTimeout(fn, ms) {
 
 function safeClearTimeout(id) {
   if (id != null && typeof clearTimeout === 'function') clearTimeout(id)
+}
+
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return ''
+  const target = String(name).toLowerCase()
+  const keys = Object.keys(headers)
+  for (let i = 0; i < keys.length; i += 1) {
+    if (keys[i].toLowerCase() === target) return String(headers[keys[i]] || '')
+  }
+  return ''
 }
 
 function parseJsonBody(raw) {
@@ -148,7 +160,7 @@ function isPlayableUrl(url) {
 function normalizeUrl(url) {
   const s = String(url || '').trim()
   if (IS_DESKTOP) return s
-  if (/^http:\/\/(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com\//i.test(s)) {
+  if (/^http:\/\/(?:(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com|(?:kw|car)-[a-z0-9-]+\.kuwo\.cn)\//i.test(s)) {
     return 'https://' + s.slice(7)
   }
   return s
@@ -305,6 +317,204 @@ async function getRoutes(forceRefresh) {
   return activeRoutes
 }
 
+function normalizeMatchText(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】/g, '')
+    .replace(/[\s\-_'".,!?/\\·、，。！？:：]+/g, '')
+}
+
+function hasSpecialVersionTag(raw) {
+  return /(?:live|现场|伴奏|instrumental|dj|remix|翻唱|cover|钢琴|piano|铃声|电音)/i.test(String(raw || ''))
+}
+
+function splitArtists(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .split(/[,/&、;|]+/)
+    .map((x) => x.replace(/\s+/g, '').trim())
+    .filter(Boolean)
+}
+
+function matchesKuwoTrack(data, reqName, reqSinger) {
+  if (!data || typeof data !== 'object') return false
+  const reqNorm = normalizeMatchText(reqName)
+  if (!reqNorm) return false
+  const title = String(data.song || data.name || '').trim()
+  const normTitle = normalizeMatchText(title)
+  if (!normTitle) return false
+  if (!hasSpecialVersionTag(reqName) && hasSpecialVersionTag(title)) return false
+  if (normTitle !== reqNorm && normTitle.indexOf(reqNorm) !== 0 && reqNorm.indexOf(normTitle) !== 0) {
+    return false
+  }
+  const reqArtists = splitArtists(reqSinger)
+  if (!reqArtists.length) return true
+  const candSinger = String(data.singer || data.artist || '').toLowerCase().replace(/\s+/g, '')
+  if (!candSinger) return false
+  for (let i = 0; i < reqArtists.length; i += 1) {
+    if (candSinger.indexOf(reqArtists[i]) >= 0 || reqArtists[i].indexOf(candSinger) >= 0) {
+      return true
+    }
+  }
+  return false
+}
+
+function pickKuwoBrIndex(types, qualityCode) {
+  if (!Array.isArray(types) || !types.length) return 0
+  if (qualityCode >= 10) {
+    let bestIdx = 0
+    let bestBr = -1
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (!t || String(t.format || '').toLowerCase() !== 'flac') continue
+      const br = Number(t.bitrate || 0)
+      if (br > bestBr) {
+        bestBr = br
+        bestIdx = i + 1
+      }
+    }
+    return bestIdx
+  }
+  if (qualityCode === 8) {
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'mp3' && Number(t.bitrate || 0) >= 320) return i + 1
+    }
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'flac') return i + 1
+    }
+    for (let i = 0; i < types.length; i += 1) {
+      const t = types[i]
+      if (t && String(t.format || '').toLowerCase() === 'mp3') return i + 1
+    }
+    return 0
+  }
+  for (let i = 0; i < types.length; i += 1) {
+    const t = types[i]
+    if (t && String(t.format || '').toLowerCase() === 'mp3' && Number(t.bitrate || 0) >= 128) return i + 1
+  }
+  for (let i = 0; i < types.length; i += 1) {
+    const t = types[i]
+    const fmt = String((t && t.format) || '').toLowerCase()
+    if (fmt === 'mp3' || fmt === 'flac' || fmt === 'ogg') return i + 1
+  }
+  return 0
+}
+
+function isKuwoFlac(data, url) {
+  return String((data && data.format) || '').toLowerCase() === 'flac' || /\.flac(?:\?|$)/i.test(String(url || ''))
+}
+
+async function verifyKuwoUrlAlive(normalizedUrl) {
+  try {
+    const { resp } = await lxRequest(
+      normalizedUrl,
+      {
+        method: 'HEAD',
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+        },
+      },
+      2000
+    )
+    const status = Number(resp.statusCode || 0)
+    if (status !== 200 && status !== 206) return false
+    const cl = Number(getHeader(resp.headers, 'content-length') || 0)
+    if (cl > 0 && cl < 100000) return false
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+async function queryOiapiKuwo(ep, musicInfo, qualityCode) {
+  const reqName = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
+  if (!reqName) throw new Error('无歌名，跳过酷我')
+  const reqSinger = String((musicInfo && (musicInfo.singer || musicInfo.artist)) || '').trim()
+  const keywords = reqSinger ? [`${reqName} ${reqSinger}`, `${reqSinger} ${reqName}`] : [reqName]
+  const baseUrl = String((ep && ep.url) || 'https://oiapi.net/api/Kuwo').trim()
+  const sep = baseUrl.indexOf('?') >= 0 ? '&' : '?'
+  const wantLossless = qualityCode >= 10
+  let anyMatched = false
+
+  for (let k = 0; k < keywords.length; k += 1) {
+    const keyword = keywords[k]
+    const fetchJson = async (extra) => {
+      const { resp, body } = await lxRequest(`${baseUrl}${sep}msg=${encodeURIComponent(keyword)}&n=1${extra}`, { method: 'GET' }, 3500)
+      const status = Number(resp.statusCode || 0)
+      if (status && (status < 200 || status >= 300)) throw new Error(`酷我HTTP ${status}`)
+      return parseJsonBody(body)
+    }
+
+    let candidateUrl = ''
+    let data = null
+    let br1Tried = false
+    if (wantLossless) {
+      br1Tried = true
+      const first = await fetchJson('&br=1').catch(() => null)
+      const fd = first && first.data
+      if (first && Number(first.code) === 1 && fd && matchesKuwoTrack(fd, reqName, reqSinger)) {
+        anyMatched = true
+        if (isPlayableUrl(fd.url) && isKuwoFlac(fd, fd.url)) {
+          candidateUrl = fd.url
+        } else if (typeof fd === 'object') {
+          data = fd
+        }
+      } else if (first && Number(first.code) === 1 && fd && typeof fd === 'object') {
+        data = fd
+      }
+    }
+
+    if (!candidateUrl && (!data || !Array.isArray(data.types) || !data.types.length)) {
+      const listRes = await fetchJson('').catch(() => null)
+      if (listRes && Number(listRes.code) === 1 && listRes.data) {
+        data = listRes.data
+      }
+    }
+
+    if (!candidateUrl && data && matchesKuwoTrack(data, reqName, reqSinger)) {
+      anyMatched = true
+      if (!wantLossless) {
+        if (isPlayableUrl(data.url)) {
+          candidateUrl = data.url
+        } else {
+          const idx = pickKuwoBrIndex(data.types, qualityCode)
+          if (idx > 0) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null)
+            const d2 = r2 && r2.data
+            if (r2 && Number(r2.code) === 1 && d2 && matchesKuwoTrack(d2, reqName, reqSinger) && isPlayableUrl(d2.url)) {
+              candidateUrl = d2.url
+            }
+          }
+        }
+      } else {
+        if (isPlayableUrl(data.url) && isKuwoFlac(data, data.url)) {
+          candidateUrl = data.url
+        } else {
+          const idx = pickKuwoBrIndex(data.types, qualityCode)
+          if (idx > 0 && (!br1Tried || idx !== 1)) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null)
+            const d2 = r2 && r2.data
+            if (r2 && Number(r2.code) === 1 && d2 && matchesKuwoTrack(d2, reqName, reqSinger) && isPlayableUrl(d2.url) && isKuwoFlac(d2, d2.url)) {
+              candidateUrl = d2.url
+            }
+          }
+        }
+      }
+    }
+
+    if (candidateUrl) {
+      const finalUrl = normalizeUrl(candidateUrl)
+      if (await verifyKuwoUrlAlive(finalUrl)) {
+        return finalUrl
+      }
+    }
+  }
+
+  throw new Error(anyMatched ? '酷我链接已过期或无目标音质流' : '酷我严格匹配无结果')
+}
+
 async function fetchEndpoints(endpoints, mid, musicInfo, qualityCode) {
   const qName = CODE_TO_NAME[qualityCode] || 'flac'
   const name = String((musicInfo && (musicInfo.name || musicInfo.title)) || '').trim()
@@ -314,6 +524,15 @@ async function fetchEndpoints(endpoints, mid, musicInfo, qualityCode) {
   for (let i = 0; i < endpoints.length; i += 1) {
     const ep = endpoints[i]
     if (!ep || !ep.url) continue
+    if (ep.maxQuality && qualityCode > ep.maxQuality) continue
+    if (ep.type === 'oiapi_kuwo') {
+      try {
+        return await queryOiapiKuwo(ep, musicInfo, qualityCode)
+      } catch (e) {
+        errors.push(`线路${i + 1}: ${(e && e.message) || String(e)}`)
+        continue
+      }
+    }
     if (ep.type !== 'vkeys_v3' && ep.type !== 'vkeys_v2' && ep.type !== 'json_get') {
       continue
     }
@@ -336,9 +555,12 @@ async function fetchEndpoints(endpoints, mid, musicInfo, qualityCode) {
       const data = parseJsonBody(body)
       const url = extractUrl(data, ep.urlField)
       if (isPlayableUrl(url)) {
-        return normalizeUrl(url)
-      }
-      if (url && /(?:^|\/)(?:RS02|C200)/i.test(url)) {
+        if (qualityCode >= 10 && /\.(?:m4a|aac|mp3)(?:\?|$)/i.test(url)) {
+          errors.push(`线路${i + 1}: 非无损格式`)
+        } else {
+          return normalizeUrl(url)
+        }
+      } else if (url && /(?:^|\/)(?:RS02|C200)/i.test(url)) {
         errors.push(`线路${i + 1}: 仅返回试听/低码片段`)
       } else if (url && isEncryptedWithoutKey(url)) {
         errors.push(`线路${i + 1}: 无密钥加密文件`)
