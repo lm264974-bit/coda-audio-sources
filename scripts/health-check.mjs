@@ -91,7 +91,7 @@ function parseAudio(buf) {
 
 function upgradeAudioUrl(url) {
   const s = String(url || '').trim();
-  if (/^http:\/\/(?:[a-z0-9-]+\.music\.126\.net|car-[a-z0-9-]+\.kuwo\.cn|(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com)\//i.test(s)) {
+  if (/^http:\/\/(?:[a-z0-9-]+\.music\.126\.net|(?:kw|car)-[a-z0-9-]+\.kuwo\.cn|(?:ws|isure|aqqmusic|dl)\.stream\.qqmusic\.qq\.com)\//i.test(s)) {
     return 'https://' + s.slice(7);
   }
   return s;
@@ -134,6 +134,9 @@ async function probeAudioStream(rawUrl, durationSec, isLosslessTier) {
     }
     if (bytes > 0 && kbps < 96) {
       return { ok: false, reason: `low-bitrate-${kbps}kbps` };
+    }
+    if (isLosslessTier && !parsed.fmt.startsWith('FLAC')) {
+      return { ok: false, reason: `non-flac-lossless:${parsed.fmt}` };
     }
     if (isLosslessTier && bytes > 0 && bytes < 5 * 1048576) {
       return { ok: false, reason: 'small-lossless-file' };
@@ -182,10 +185,162 @@ function fillTemplate(tpl, vars) {
   ));
 }
 
+function normalizeMatchText(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】/g, '')
+    .replace(/[\s\-_'".,!?/\\·、，。！？:：]+/g, '');
+}
+
+function hasSpecialVersionTag(raw) {
+  return /(?:live|现场|伴奏|instrumental|dj|remix|翻唱|cover|钢琴|piano|铃声|电音)/i.test(String(raw || ''));
+}
+
+function splitArtists(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .split(/[,/&、;|]+/)
+    .map((x) => x.replace(/\s+/g, '').trim())
+    .filter(Boolean);
+}
+
+function matchesKuwoTrack(data, reqName, reqSinger) {
+  if (!data || typeof data !== 'object') return false;
+  const reqNorm = normalizeMatchText(reqName);
+  if (!reqNorm) return false;
+  const title = String(data.song || data.name || '').trim();
+  const normTitle = normalizeMatchText(title);
+  if (!normTitle) return false;
+  if (!hasSpecialVersionTag(reqName) && hasSpecialVersionTag(title)) return false;
+  if (normTitle !== reqNorm && !normTitle.startsWith(reqNorm) && !reqNorm.startsWith(normTitle)) return false;
+  const reqArtists = splitArtists(reqSinger);
+  if (!reqArtists.length) return true;
+  const candSinger = String(data.singer || data.artist || '').toLowerCase().replace(/\s+/g, '');
+  if (!candSinger) return false;
+  return reqArtists.some((a) => candSinger.includes(a) || a.includes(candSinger));
+}
+
+function pickKuwoBrIndex(types, requireLossless) {
+  if (!Array.isArray(types) || !types.length) return 0;
+  if (requireLossless) {
+    let bestIdx = 0;
+    let bestBr = -1;
+    types.forEach((t, i) => {
+      if (t && String(t.format || '').toLowerCase() === 'flac' && Number(t.bitrate || 0) > bestBr) {
+        bestBr = Number(t.bitrate || 0);
+        bestIdx = i + 1;
+      }
+    });
+    return bestIdx;
+  }
+  const mp3 = types.findIndex((t) => t && String(t.format || '').toLowerCase() === 'mp3' && Number(t.bitrate || 0) >= 128);
+  if (mp3 >= 0) return mp3 + 1;
+  const anyPlayable = types.findIndex((t) => t && ['mp3', 'flac', 'ogg'].includes(String(t.format || '').toLowerCase()));
+  return anyPlayable >= 0 ? anyPlayable + 1 : 0;
+}
+
+async function verifyKuwoUrlAlive(rawUrl) {
+  const url = upgradeAudioUrl(rawUrl);
+  try {
+    const r = await fetch(url, {
+      method: 'HEAD',
+      headers: { 'User-Agent': BROWSER_UA },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(2500),
+    });
+    if (r.status !== 200 && r.status !== 206) return false;
+    const cl = Number(r.headers.get('content-length') || 0);
+    if (cl > 0 && cl < 100000) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveOiapiKuwoOnce(baseUrl, track, requireLossless) {
+  const t0 = performance.now();
+  const keywords = track.singer ? [`${track.name} ${track.singer}`, `${track.singer} ${track.name}`] : [track.name];
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const isFlac = (d, u) => String(d?.format || '').toLowerCase() === 'flac' || /\.flac(?:\?|$)/i.test(String(u || ''));
+  let anyMatched = false;
+
+  for (const keyword of keywords) {
+    const fetchJson = (extra) => fetch(`${baseUrl}${sep}msg=${encodeURIComponent(keyword)}&n=1${extra}`, {
+      headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(4500),
+    }).then((r) => r.json());
+
+    let candidateUrl = '';
+    let data = null;
+    let br1Tried = false;
+    if (requireLossless) {
+      br1Tried = true;
+      const first = await fetchJson('&br=1').catch(() => null);
+      if (Number(first?.code) === 1 && first?.data && matchesKuwoTrack(first.data, track.name, track.singer)) {
+        anyMatched = true;
+        if (first.data.url && isFlac(first.data, first.data.url)) {
+          candidateUrl = first.data.url;
+        } else if (typeof first.data === 'object') {
+          data = first.data;
+        }
+      } else if (Number(first?.code) === 1 && first?.data && typeof first.data === 'object') {
+        data = first.data;
+      }
+    }
+
+    if (!candidateUrl && (!data || !Array.isArray(data.types) || !data.types.length)) {
+      const listRes = await fetchJson('').catch(() => null);
+      if (Number(listRes?.code) === 1 && listRes?.data) {
+        data = listRes.data;
+      }
+    }
+
+    if (!candidateUrl && data && matchesKuwoTrack(data, track.name, track.singer)) {
+      anyMatched = true;
+      if (!requireLossless) {
+        if (data.url) {
+          candidateUrl = data.url;
+        } else {
+          const idx = pickKuwoBrIndex(data.types, false);
+          if (idx > 0) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null);
+            if (Number(r2?.code) === 1 && r2?.data?.url && matchesKuwoTrack(r2.data, track.name, track.singer)) {
+              candidateUrl = r2.data.url;
+            }
+          }
+        }
+      } else {
+        if (data.url && isFlac(data, data.url)) {
+          candidateUrl = data.url;
+        } else {
+          const idx = pickKuwoBrIndex(data.types, true);
+          if (idx > 0 && (!br1Tried || idx !== 1)) {
+            const r2 = await fetchJson(`&br=${idx}`).catch(() => null);
+            if (Number(r2?.code) === 1 && r2?.data?.url && matchesKuwoTrack(r2.data, track.name, track.singer) && isFlac(r2.data, r2.data.url)) {
+              candidateUrl = r2.data.url;
+            }
+          }
+        }
+      }
+    }
+
+    if (candidateUrl && await verifyKuwoUrlAlive(candidateUrl)) {
+      return { audioUrl: candidateUrl, apiMs: Math.round(performance.now() - t0) };
+    }
+  }
+
+  throw new Error(anyMatched ? 'oiapi-stale-or-no-flac' : 'oiapi-no-match');
+}
+
 async function resolveWyOnce(route, track) {
   const levelMap = { '128k': 'standard', '320k': 'exhigh', flac: 'lossless', hires: 'hires', atmos: 'sky', master: 'jymaster' };
   const hywMap = { '128k': '128k', '320k': '320k', flac: 'flac', hires: 'flac24bit', atmos: 'flac24bit', master: 'flac24bit' };
   const t0 = performance.now();
+
+  if (route.type === 'oiapi_kuwo') {
+    const isLossless = track.tier !== '128k' && track.tier !== '320k';
+    return resolveOiapiKuwoOnce(route.url || 'https://oiapi.net/api/Kuwo', track, isLossless);
+  }
 
   if (route.type === 'kxwa') {
     const base = String(route.base || '').replace(/\/+$/, '');
@@ -288,18 +443,30 @@ async function testTxEndpoint(ep) {
   let passed = 0;
   let msSum = 0;
   for (const track of TX_TESTS) {
+    if (ep.maxQuality && track.q > ep.maxQuality) {
+      details.push({ track: `${track.name}/${track.quality}`, ok: false, reason: 'exceeds-maxQuality' });
+      continue;
+    }
     const t0 = performance.now();
     try {
-      const targetUrl = fillTemplate(ep.url, { mid: track.mid, q: track.q, quality: track.quality, name: track.name, singer: track.singer });
-      const d = await fetch(targetUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15', Accept: 'application/json', ...(ep.headers || {}) },
-        signal: AbortSignal.timeout(6000),
-      }).then((r) => r.json());
-      const apiMs = Math.round(performance.now() - t0);
-      const audioUrl = extractAudioUrl(d, ep.urlField);
-      if (!audioUrl) {
-        details.push({ track: `${track.name}/${track.quality}`, ok: false, reason: d?.message || 'no-url' });
-        continue;
+      let audioUrl = '';
+      let apiMs = 0;
+      if (ep.type === 'oiapi_kuwo') {
+        const res = await resolveOiapiKuwoOnce(ep.url || 'https://oiapi.net/api/Kuwo', track, track.quality === 'flac' || track.quality === 'master');
+        audioUrl = res.audioUrl;
+        apiMs = res.apiMs;
+      } else {
+        const targetUrl = fillTemplate(ep.url, { mid: track.mid, q: track.q, quality: track.quality, name: track.name, singer: track.singer });
+        const d = await fetch(targetUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15', Accept: 'application/json', ...(ep.headers || {}) },
+          signal: AbortSignal.timeout(6000),
+        }).then((r) => r.json());
+        apiMs = Math.round(performance.now() - t0);
+        audioUrl = extractAudioUrl(d, ep.urlField);
+        if (!audioUrl) {
+          details.push({ track: `${track.name}/${track.quality}`, ok: false, reason: d?.message || 'no-url' });
+          continue;
+        }
       }
       const probe = await probeAudioStream(audioUrl, track.sec, track.quality === 'flac' || track.quality === 'master');
       if (probe.ok) {
@@ -328,13 +495,28 @@ async function discoverFreshCandidates() {
   const wyCandidates = [];
   const txCandidates = [];
   try {
-    const [xh, xl, hyw] = await Promise.all([
+    const [xh, xl, all, hyw] = await Promise.all([
       fetch('https://raw.githubusercontent.com/pdone/lx-music-source/main/xinghai/latest.js', { signal: AbortSignal.timeout(6000) }).then((r) => r.ok ? r.text() : '').catch(() => ''),
       fetch('https://raw.githubusercontent.com/pdone/lx-music-source/main/xinglan/latest.js', { signal: AbortSignal.timeout(6000) }).then((r) => r.ok ? r.text() : '').catch(() => ''),
+      fetch('https://raw.githubusercontent.com/pdone/lx-music-source/main/allinone/latest.js', { signal: AbortSignal.timeout(6000) }).then((r) => r.ok ? r.text() : '').catch(() => ''),
       fetch('https://raw.githubusercontent.com/xzh767/lxmusic-source-all/main/' + encodeURIComponent('HYWmusic_公益版-lx_v1.3.2.js'), { signal: AbortSignal.timeout(6000) }).then((r) => r.ok ? r.text() : '').catch(() => ''),
     ]);
-    for (const m of xh.matchAll(/https:\/\/[a-z0-9.-]+\/lx\/api/gi)) {
-      wyCandidates.push({ type: 'kxwa', base: m[0] });
+    for (const src of [all, xl, xh]) {
+      for (const m of src.matchAll(/https:\/\/[a-z0-9.-]+\/lx\/api\/?/gi)) {
+        wyCandidates.push({ type: 'kxwa', base: m[0].replace(/\/+$/, '') });
+      }
+    }
+    if (all.includes('oiapi.net/api/Kuwo')) {
+      wyCandidates.push({ type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' });
+      txCandidates.push({ type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' });
+    }
+    if (all.includes('cyapi.top/API/qq_music.php')) {
+      const cyKey = all.match(/CYAPI_KEY\s*=\s*'([^']+)'/)?.[1] || '1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1';
+      txCandidates.push({
+        type: 'json_get',
+        url: `https://cyapi.top/API/qq_music.php?apikey=${cyKey}&type=json&mid={mid}&quality={q}`,
+        maxQuality: 8,
+      });
     }
     if (hyw) {
       const apiBase = hyw.match(/API_BASE\s*=\s*'(https:\/\/[^']+)'/)?.[1];
@@ -392,7 +574,9 @@ async function main() {
       [
         ...(currentWyPrimaryRes.tlsOk && currentWyPrimaryRes.passed > 0 ? [routes.wy.primary] : []),
         ...(routes.wy.backups || []),
+        { type: 'kxwa', base: 'https://yy.zddyr.top/lx/api' },
         { type: 'kxwa', base: 'https://yy.kxwa.top/lx/api' },
+        { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
         { type: 'hyw', url: 'https://23.254.145.153/api/music/url', key: '6C1F-53W0-GRKI-EVFG' },
         { type: 'haitang', url: 'https://musicapi.haitangw.net/music/wy_song_kw.php' },
         { type: 'haitang', url: 'https://music.haitangw.cc/music/wy_song_kw.php' },
@@ -417,39 +601,71 @@ async function main() {
         .filter((r) => routeKey(r) !== routeKey(winner));
       routesModified = true;
       wyReport.healed = true;
+      wyReport.activePrimary = passing[0];
     }
     wyReport.candidates = tested.map((t) => ({ key: routeKey(t.route), tlsOk: t.tlsOk, passed: t.passed, avgMs: t.avgMs }));
   }
 
   // 2. Check TX endpoints
-  const txResults = await Promise.all((routes.tx.endpoints || []).map(testTxEndpoint));
+  const CORE_TX_ENDPOINTS = [
+    { type: 'oiapi_kuwo', url: 'https://oiapi.net/api/Kuwo' },
+    { type: 'json_get', url: 'https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={mid}&quality={q}', maxQuality: 8 },
+    { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
+  ];
+  const coreTxKeys = new Set(CORE_TX_ENDPOINTS.map(routeKey));
+  let txResults = await Promise.all((routes.tx.endpoints || []).map(testTxEndpoint));
   let txHealed = false;
   let workingTx = txResults.filter((r) => r.tlsOk && r.passed > 0);
-  if (!workingTx.length || !txResults[0]?.tlsOk || txResults[0].passed === 0) {
+  const vkeysNotFirst = routes.tx.endpoints?.[0]?.type !== 'vkeys_v3';
+
+  if (!workingTx.length || !txResults[0]?.tlsOk || txResults[0].passed === 0 || vkeysNotFirst) {
+    const existingByKey = new Map(txResults.map((r) => [routeKey(r.ep), r]));
     const discovered = await discoverFreshCandidates();
     const txPool = dedupRoutes(
       [
         ...(routes.tx.endpoints || []),
-        { type: 'vkeys_v3', url: 'https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}' },
+        ...CORE_TX_ENDPOINTS,
         { type: 'vkeys_v2', url: 'https://api.vkeys.cn/v2/music/tencent/geturl?mid={mid}&quality={q}' },
         ...discovered.txCandidates,
       ],
       routeKey
     );
-    const retested = await Promise.all(txPool.map(testTxEndpoint));
-    const sorted = retested
+    const needFullSearch = !workingTx.length || !txResults[0]?.tlsOk || txResults[0].passed === 0;
+    const poolToTest = needFullSearch ? txPool : dedupRoutes([...(routes.tx.endpoints || []), ...CORE_TX_ENDPOINTS], routeKey);
+    const retested = await Promise.all(poolToTest.map((ep) => existingByKey.get(routeKey(ep)) || testTxEndpoint(ep)));
+    const passing = retested
       .filter((r) => r.tlsOk && r.passed > 0)
       .sort((a, b) => (b.passed !== a.passed ? b.passed - a.passed : a.avgMs - b.avgMs));
-    if (sorted.length) {
-      routes.tx.endpoints = sorted.map((x) => x.ep);
-      workingTx = sorted;
-      routesModified = true;
-      txHealed = true;
+    const vkeysPass = passing.find((r) => r.ep.type === 'vkeys_v3' && r.passed >= 2);
+    const orderedPassing = vkeysPass ? [vkeysPass, ...passing.filter((r) => r !== vkeysPass)] : passing;
+    const passingKeys = new Set(orderedPassing.map((r) => routeKey(r.ep)));
+    const tailCore = retested
+      .filter((r) => r.tlsOk && !passingKeys.has(routeKey(r.ep)) && coreTxKeys.has(routeKey(r.ep)))
+      .map((r) => r.ep);
+
+    if (orderedPassing.length) {
+      const nextEps = [...orderedPassing.map((x) => x.ep), ...tailCore];
+      txResults = retested;
+      workingTx = orderedPassing;
+      if (JSON.stringify(nextEps) !== JSON.stringify(routes.tx.endpoints)) {
+        routes.tx.endpoints = nextEps;
+        routesModified = true;
+        txHealed = true;
+      }
     }
   } else {
-    const cleaned = txResults.filter((r) => r.tlsOk && r.passed > 0).map((r) => r.ep);
-    if (cleaned.length > 0 && cleaned.length !== routes.tx.endpoints.length) {
-      routes.tx.endpoints = cleaned;
+    const passing = txResults.filter((r) => r.tlsOk && r.passed > 0);
+    const vkeysRes = passing.find((r) => r.ep.type === 'vkeys_v3' && r.passed >= 2);
+    const orderedPassing = vkeysRes
+      ? [vkeysRes, ...passing.filter((r) => r !== vkeysRes)]
+      : [...passing].sort((a, b) => (b.passed !== a.passed ? b.passed - a.passed : a.avgMs - b.avgMs));
+    const passingKeys = new Set(orderedPassing.map((r) => routeKey(r.ep)));
+    const tailCore = txResults
+      .filter((r) => r.tlsOk && !passingKeys.has(routeKey(r.ep)) && coreTxKeys.has(routeKey(r.ep)))
+      .map((r) => r.ep);
+    const nextEps = [...orderedPassing.map((r) => r.ep), ...tailCore];
+    if (nextEps.length > 0 && JSON.stringify(nextEps) !== JSON.stringify(routes.tx.endpoints)) {
+      routes.tx.endpoints = nextEps;
       routesModified = true;
     }
   }
@@ -474,6 +690,7 @@ async function main() {
   const wyAlive = wyReport.healed || (currentWyPrimaryRes.tlsOk && currentWyPrimaryRes.passed > 0) || currentBackupResults.some((r) => r.tlsOk && r.passed > 0);
   const txAlive = workingTx.length > 0;
 
+  const activeWyPrimary = wyReport.activePrimary || wyReport.primary;
   const summary = {
     checkedAt: nowIso,
     dryRun: DRY_RUN,
@@ -481,10 +698,10 @@ async function main() {
     wyAlive,
     wyPrimary: {
       key: routeKey(routes.wy.primary),
-      passed: wyReport.primary.passed,
-      total: wyReport.primary.total,
-      avgMs: wyReport.primary.avgMs,
-      details: wyReport.primary.details,
+      passed: activeWyPrimary.passed,
+      total: activeWyPrimary.total,
+      avgMs: activeWyPrimary.avgMs,
+      details: activeWyPrimary.details,
     },
     wyBackups: currentBackupResults.map((b) => ({
       key: routeKey(b.route),
