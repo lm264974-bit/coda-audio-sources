@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-31T06:34:10.356Z",
-  "lastVerifiedAt": "2026-12-31T06:34:10.356Z",
+  "updatedAt": "2026-12-31T19:55:25.004Z",
+  "lastVerifiedAt": "2026-12-31T19:55:25.004Z",
   "wy": {
     "primary": {
       "type": "oiapi_kuwo",
@@ -42,17 +42,13 @@
   "tx": {
     "endpoints": [
       {
-        "type": "vkeys_v3",
-        "url": "https://api.vkeys.cn/music/tencent/song/link?mid={mid}&quality={q}"
+        "type": "oiapi_kuwo",
+        "url": "https://oiapi.net/api/Kuwo"
       },
       {
         "type": "json_get",
         "url": "https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={mid}&quality={q}",
         "maxQuality": 8
-      },
-      {
-        "type": "oiapi_kuwo",
-        "url": "https://oiapi.net/api/Kuwo"
       }
     ]
   }
